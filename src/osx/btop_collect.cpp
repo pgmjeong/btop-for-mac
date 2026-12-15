@@ -1790,6 +1790,47 @@ namespace Net {
 }  // namespace Net
 
 namespace Proc {
+#if defined(__arm64__)
+	//? Cumulative GPU time (ns) per pid, from the AGX user clients of the GPU accelerator (no root needed)
+	static std::unordered_map<size_t, uint64_t> gpu_times_by_pid() {
+		std::unordered_map<size_t, uint64_t> times;
+		io_iterator_t accs;
+		if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &accs) != KERN_SUCCESS) return times;
+		while (io_object_t acc = IOIteratorNext(accs)) {
+			io_iterator_t clients;
+			if (IORegistryEntryGetChildIterator(acc, kIOServicePlane, &clients) == KERN_SUCCESS) {
+				while (io_object_t client = IOIteratorNext(clients)) {
+					if (IOObjectConformsTo(client, "AGXDeviceUserClient")) {
+						CFRef<CFStringRef> creator((CFStringRef)IORegistryEntryCreateCFProperty(client, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0));
+						CFRef<CFArrayRef> usage((CFArrayRef)IORegistryEntryCreateCFProperty(client, CFSTR("AppUsage"), kCFAllocatorDefault, 0));
+						char buf[128];
+						int pid = 0;
+						if (creator.get() and CFGetTypeID(creator.get()) == CFStringGetTypeID()
+							and CFStringGetCString(creator.get(), buf, sizeof(buf), kCFStringEncodingUTF8)
+							and sscanf(buf, "pid %d", &pid) == 1 and pid > 0) {
+							uint64_t total = 0;
+							if (usage.get() and CFGetTypeID(usage.get()) == CFArrayGetTypeID()) {
+								for (CFIndex i = 0; i < CFArrayGetCount(usage.get()); i++) {
+									auto entry = (CFDictionaryRef)CFArrayGetValueAtIndex(usage.get(), i);
+									if (not entry or CFGetTypeID(entry) != CFDictionaryGetTypeID()) continue;
+									auto num = (CFNumberRef)CFDictionaryGetValue(entry, CFSTR("accumulatedGPUTime"));
+									int64_t ns = 0;
+									if (num and CFNumberGetValue(num, kCFNumberSInt64Type, &ns) and ns > 0) total += ns;
+								}
+							}
+							times[pid] += total;
+						}
+					}
+					IOObjectRelease(client);
+				}
+				IOObjectRelease(clients);
+			}
+			IOObjectRelease(acc);
+		}
+		IOObjectRelease(accs);
+		return times;
+	}
+#endif
 
 	vector<proc_info> current_procs;
 	std::unordered_map<string, string> uid_user;
@@ -1931,6 +1972,20 @@ namespace Proc {
 			}
 			uint64_t cpu_t = 0;
 
+		#if defined(__arm64__)
+			//? Per-process power: CPU energy from rusage plus a share of GPU power by GPU time
+			static std::unordered_map<size_t, uint64_t> gpu_prev;
+			static uint64_t pwr_last_time = 0;
+			auto gpu_now = gpu_times_by_pid();
+			uint64_t gpu_total_delta = 0;
+			for (const auto& [gpid, t] : gpu_now) {
+				if (auto it = gpu_prev.find(gpid); it != gpu_prev.end() and t > it->second) gpu_total_delta += t - it->second;
+			}
+			const double gpu_watts = Cpu::current_cpu.pwr_gpu;
+			const double pwr_dt = pwr_last_time > 0 and timeNow > pwr_last_time ? (timeNow - pwr_last_time) / 1e6 : 0.0;
+			pwr_last_time = timeNow;
+		#endif
+
 			std::unique_ptr<kinfo_proc[]> processes(new kinfo_proc[size / sizeof(kinfo_proc)]);
 			if (sysctl(mib, 4, processes.get(), &size, nullptr, 0) == 0) {
 				size_t count = size / sizeof(struct kinfo_proc);
@@ -2029,6 +2084,25 @@ namespace Proc {
 					//? Update cached value with latest cpu times
 					new_proc.cpu_t = cpu_t;
 
+				#if defined(__arm64__)
+					{
+						double watts = -1;
+						struct rusage_info_v6 ri{};
+						if (proc_pid_rusage(new_proc.pid, RUSAGE_INFO_V6, (rusage_info_t *)&ri) == 0) {
+							if (new_proc.energy_nj > 0 and pwr_dt > 0 and ri.ri_energy_nj >= new_proc.energy_nj)
+								watts = (ri.ri_energy_nj - new_proc.energy_nj) / 1e9 / pwr_dt;
+							new_proc.energy_nj = ri.ri_energy_nj;
+						}
+						if (gpu_total_delta > 0 and gpu_watts > 0) {
+							auto now_it = gpu_now.find(new_proc.pid);
+							auto prev_it = gpu_prev.find(new_proc.pid);
+							if (now_it != gpu_now.end() and prev_it != gpu_prev.end() and now_it->second > prev_it->second)
+								watts = max(watts, 0.0) + gpu_watts * (double)(now_it->second - prev_it->second) / (double)gpu_total_delta;
+						}
+						new_proc.pwr_w = watts;
+					}
+				#endif
+
 					if (show_detailed and not got_detailed and new_proc.pid == detailed_pid) {
 						got_detailed = true;
 					}
@@ -2070,6 +2144,9 @@ namespace Proc {
 				}
 
 				old_cputimes = cputimes;
+			#if defined(__arm64__)
+				gpu_prev = std::move(gpu_now);
+			#endif
 			}
 		}
 

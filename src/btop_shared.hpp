@@ -406,6 +406,8 @@ namespace Proc {
 		size_t tree_index{};
 		bool collapsed{};
 		bool filtered{};
+		double pwr_w = -1;      // Estimated power in watts (CPU energy + share of GPU power), -1 = unknown
+		uint64_t energy_nj{};   // Last cumulative CPU energy reading
 	};
 
 	//* Container for process info box
