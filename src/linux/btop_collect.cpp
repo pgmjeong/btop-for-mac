@@ -154,6 +154,39 @@ namespace Cpu {
 	//* Cumulative CPU package energy from RAPL, 0 when unavailable
 	long long get_cpuConsumptionUJoules();
 
+	//* DGX Spark (GB10) power telemetry from the "spbm" hwmon driver
+	//* (https://github.com/antheas/spark_hwmon): system, SoC, CPU, GPU and DLA power
+	namespace Spbm {
+		bool found = false;
+		std::unordered_map<string, fs::path> power_inputs; //? label -> powerN_input (microwatts)
+
+		bool init(const fs::path& hwmon_root = "/sys/class/hwmon") {
+			power_inputs.clear();
+			std::error_code ec;
+			for (const auto& dir : fs::directory_iterator(hwmon_root, ec)) {
+				if (readfile(dir.path() / "name") != "spbm") continue;
+				for (const auto& file : fs::directory_iterator(dir.path(), ec)) {
+					const string fname = file.path().filename();
+					if (not fname.starts_with("power") or not fname.ends_with("_label")) continue;
+					const auto input = dir.path() / s_replace(fname, "_label", "_input");
+					if (fs::exists(input)) power_inputs[readfile(file.path())] = input;
+				}
+				break;
+			}
+			found = power_inputs.contains("sys_total");
+			return found;
+		}
+
+		//* Power for a channel label in watts, -1 if missing or unreadable
+		float read(const string& label) {
+			auto it = power_inputs.find(label);
+			if (it == power_inputs.end()) return -1;
+			try {
+				return stoll(readfile(it->second, "-1")) / 1e6f;
+			} catch (...) { return -1; }
+		}
+	}
+
 	//* Populate found_sensors map
 	bool get_sensors();
 
@@ -439,6 +472,10 @@ namespace Shared {
 
 		//? Power summary line: CPU package power (RAPL) and/or GPU power draw
 		Cpu::pwr_line_supported = (Cpu::get_cpuConsumptionUJoules() > 0);
+		if (Cpu::Spbm::init()) {
+			Cpu::pwr_line_supported = true;
+			Cpu::supports_watts = true;
+		}
 	#ifdef GPU_SUPPORT
 		for (const auto& gpu : Gpu::gpus)
 			if (gpu.supported_functions.pwr_usage) Cpu::pwr_line_supported = true;
@@ -1255,11 +1292,21 @@ namespace Cpu {
 		if (Config::getB("show_battery") and has_battery)
 			current_bat = get_battery();
 
-		if (Config::getB("show_cpu_watts") and supports_watts)
+		//? DGX Spark: every part comes from the SPBM firmware telemetry
+		if (Config::getB("show_cpu_watts") and Spbm::found) {
+			const float cpu_p = Spbm::read("cpu_p"), cpu_e = Spbm::read("cpu_e");
+			current_cpu.usage_watts = (cpu_p >= 0 or cpu_e >= 0) ? max(cpu_p, 0.0f) + max(cpu_e, 0.0f) : -1;
+			current_cpu.pwr_sys = Spbm::read("sys_total");
+			current_cpu.pwr_chip = Spbm::read("soc_pkg");
+			current_cpu.pwr_gpu = Spbm::read("gpu");
+			current_cpu.pwr_ane = Spbm::read("dla");
+			current_cpu.pwr_ram = -1;
+		}
+		else if (Config::getB("show_cpu_watts") and supports_watts)
 			current_cpu.usage_watts = get_cpuConsumptionWatts();
 
 		//? Power summary: GPU draw from the GPU collectors, total = known parts
-		if (Config::getB("show_cpu_watts") and pwr_line_supported) {
+		if (Config::getB("show_cpu_watts") and pwr_line_supported and not Spbm::found) {
 			float gpu_watts = -1;
 		#ifdef GPU_SUPPORT
 			for (const auto& gpu : Gpu::gpus)

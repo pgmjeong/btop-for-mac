@@ -974,11 +974,11 @@ namespace Cpu {
 			const string head_str = fmt_w(head) + 'W';
 
 			const array<std::pair<string, float>, 5> parts = {{
-				{"Chip", has_sys ? cpu.pwr_chip : -2.0f},
+				{apple ? "Chip" : "SoC", has_sys ? cpu.pwr_chip : -2.0f},
 				{"CPU", apple or supports_watts ? cpu.usage_watts : -2.0f},
 				{"GPU", apple or cpu.pwr_gpu >= 0 ? cpu.pwr_gpu : -2.0f},
 				{"RAM", apple ? cpu.pwr_ram : -2.0f},
-				{"ANE", apple ? cpu.pwr_ane : -2.0f}
+				{apple ? "ANE" : "DLA", apple or cpu.pwr_ane >= 0 ? cpu.pwr_ane : -2.0f}
 			}};
 
 			const int avail = b_width - 2;
