@@ -209,6 +209,8 @@ namespace Cpu {
 	extern string box;
 	extern int x, y, width, height, min_width, min_height;
 	extern bool shown, redraw, got_sensors, cpu_temp_only, has_battery, supports_watts;
+	//? True when the power summary line in the cpu box has something to show
+	extern bool pwr_line_supported;
 	extern string cpuName, cpuHz;
 	extern vector<string> available_fields;
 	extern vector<string> available_sensors;

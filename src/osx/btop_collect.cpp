@@ -169,7 +169,7 @@ namespace Cpu {
 	vector<string> available_fields = {"Auto", "total"};
 	vector<string> available_sensors = {"Auto"};
 	cpu_info current_cpu;
-	bool got_sensors = false, cpu_temp_only = false, supports_watts = false;
+	bool got_sensors = false, cpu_temp_only = false, supports_watts = false, pwr_line_supported = false;
 	int core_offset = 0;
 
 	//* Populate found_sensors map
@@ -828,6 +828,7 @@ namespace Shared {
 	#if defined(GPU_SUPPORT) && defined(__arm64__)
 		Cpu::supports_watts = Cpu::Power::init();
 	#endif
+		Cpu::pwr_line_supported = Cpu::supports_watts;
 		Cpu::collect();
 		for (auto &[field, vec] : Cpu::current_cpu.cpu_percent) {
 			if (not vec.empty() and not v_contains(Cpu::available_fields, field)) Cpu::available_fields.push_back(field);

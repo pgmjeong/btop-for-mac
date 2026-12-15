@@ -903,10 +903,8 @@ namespace Cpu {
 		n_gpus_to_show = show_gpu ? (gpus.size() - (gpu_always ? 0 : Gpu::shown)) : 0;
 	#endif
 		max_row -= n_gpus_to_show;
-	#ifdef __APPLE__
-		const bool show_pwr_line = show_watts;
+		const bool show_pwr_line = Config::getB("show_cpu_watts") and pwr_line_supported;
 		if (show_pwr_line) max_row--;
-	#endif
 
 		auto is_cpu_enabled = [&cpu](const std::int32_t num) -> bool {
 			return !cpu.active_cpus.has_value() || std::ranges::find(cpu.active_cpus.value(), num) != cpu.active_cpus.value().end();
@@ -961,24 +959,33 @@ namespace Cpu {
 			}
 		}
 
-	#ifdef __APPLE__
-		//? Power summary like macmon: system total (SMC), then chip total and its parts (IOReport)
+		//? Power summary like macmon: system total (SMC), then chip total and its parts (IOReport).
+		//? Elsewhere: total of the readable parts (CPU package via RAPL, GPU draw), then the parts.
 		if (show_pwr_line and cy < b_height - 1 and cc <= b_columns) {
 			const auto fmt_w = [](float w) { return w < 0 ? string{"--"} : fmt::format("{:.{}f}", w, w < 9.95f ? 2 : w < 99.95f ? 1 : 0); };
 			const bool has_sys = cpu.pwr_sys > 0;
 			const float head = has_sys ? cpu.pwr_sys : cpu.pwr_chip;
-			const string head_label = has_sys ? "SYS " : "Chip ";
+		#ifdef __APPLE__
+			constexpr bool apple = true;
+		#else
+			constexpr bool apple = false;
+		#endif
+			const string head_label = has_sys ? "SYS " : apple ? "Chip " : "PWR ";
 			const string head_str = fmt_w(head) + 'W';
 
 			const array<std::pair<string, float>, 5> parts = {{
-				{"Chip", has_sys ? cpu.pwr_chip : -2.0f}, {"CPU", cpu.usage_watts}, {"GPU", cpu.pwr_gpu}, {"RAM", cpu.pwr_ram}, {"ANE", cpu.pwr_ane}
+				{"Chip", has_sys ? cpu.pwr_chip : -2.0f},
+				{"CPU", apple or supports_watts ? cpu.usage_watts : -2.0f},
+				{"GPU", apple or cpu.pwr_gpu >= 0 ? cpu.pwr_gpu : -2.0f},
+				{"RAM", apple ? cpu.pwr_ram : -2.0f},
+				{"ANE", apple ? cpu.pwr_ane : -2.0f}
 			}};
 
 			const int avail = b_width - 2;
 			int used = (int)head_label.size() + (int)head_str.size();
 			string body;
 			for (const auto& [name, w] : parts) {
-				if (w == -2.0f) continue; //? chip already shown as headline
+				if (w == -2.0f) continue; //? shown as headline, or not available on this platform
 				const string val = fmt_w(w) + 'W';
 				const int len = 1 + (int)name.size() + 1 + (int)val.size();
 				if (used + len > avail) break;
@@ -992,7 +999,6 @@ namespace Cpu {
 			out += Mv::to(b_y + pwr_cy, b_x + 1) + Theme::c("main_fg") + Fx::b + head_label + Theme::g("cached").at(head_pct) + head_str + Fx::ub
 				+ body + string(max(avail - used, 0), ' ');
 		}
-	#endif
 
 		//? Load average
 		if (cy < b_height - 1 and cc <= b_columns) {
@@ -2379,7 +2385,7 @@ namespace Draw {
 			y = cpu_bottom ? Term::height - height + 1 : 1;
 
 			//? One extra row for the SoC power summary line (Apple Silicon)
-			const int pwr_line = (Config::getB("show_cpu_watts") and Cpu::supports_watts) ? 1 : 0;
+			const int pwr_line = (Config::getB("show_cpu_watts") and Cpu::pwr_line_supported) ? 1 : 0;
 		#ifdef GPU_SUPPORT
 			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - 5 - pwr_line)));
 		#else

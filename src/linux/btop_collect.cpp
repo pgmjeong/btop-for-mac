@@ -149,6 +149,10 @@ namespace Cpu {
 	bool got_sensors{};
 	bool cpu_temp_only{};
 	bool supports_watts = true;
+	bool pwr_line_supported = false;
+
+	//* Cumulative CPU package energy from RAPL, 0 when unavailable
+	long long get_cpuConsumptionUJoules();
 
 	//* Populate found_sensors map
 	bool get_sensors();
@@ -432,6 +436,13 @@ namespace Shared {
 		//? Init for namespace Mem
 		Mem::old_uptime = system_uptime();
 		Mem::collect();
+
+		//? Power summary line: CPU package power (RAPL) and/or GPU power draw
+		Cpu::pwr_line_supported = (Cpu::get_cpuConsumptionUJoules() > 0);
+	#ifdef GPU_SUPPORT
+		for (const auto& gpu : Gpu::gpus)
+			if (gpu.supported_functions.pwr_usage) Cpu::pwr_line_supported = true;
+	#endif
 
 		Logger::debug("Shared::init() : Initialized.");
 	}
@@ -1246,6 +1257,20 @@ namespace Cpu {
 
 		if (Config::getB("show_cpu_watts") and supports_watts)
 			current_cpu.usage_watts = get_cpuConsumptionWatts();
+
+		//? Power summary: GPU draw from the GPU collectors, total = known parts
+		if (Config::getB("show_cpu_watts") and pwr_line_supported) {
+			float gpu_watts = -1;
+		#ifdef GPU_SUPPORT
+			for (const auto& gpu : Gpu::gpus)
+				if (gpu.supported_functions.pwr_usage) gpu_watts = max(gpu_watts, 0.0f) + gpu.pwr_usage / 1000.0f;
+		#endif
+			current_cpu.pwr_gpu = gpu_watts;
+			float total = -1;
+			if (supports_watts and current_cpu.usage_watts > 0) total = current_cpu.usage_watts;
+			if (gpu_watts >= 0) total = max(total, 0.0f) + gpu_watts;
+			current_cpu.pwr_chip = total;
+		}
 
 		cpu.active_cpus = std::make_optional(detect_active_cpus());
 
