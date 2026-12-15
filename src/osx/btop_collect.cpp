@@ -192,6 +192,97 @@ namespace Cpu {
 	string cpu_sensor;
 	vector<string> core_sensors;
 	std::unordered_map<int, int> core_mapping;
+
+#if defined(GPU_SUPPORT) && defined(__arm64__)
+	//? Apple Silicon CPU power via IOReport "Energy Model" counters (no root needed)
+	namespace Power {
+		IOReportSubscriptionRef sub = nullptr;
+		CFMutableDictionaryRef chan = nullptr;
+		CFDictionaryRef prev_sample = nullptr;
+		uint64_t prev_ns = 0;
+
+		static uint64_t now_ns() {
+			static mach_timebase_info_data_t timebase = {0, 0};
+			if (timebase.denom == 0) mach_timebase_info(&timebase);
+			return mach_absolute_time() * timebase.numer / timebase.denom;
+		}
+
+		static double to_joules(int64_t value, CFStringRef unit_ref) {
+			double energy = static_cast<double>(value);
+			char buf[32] = {0};
+			if (unit_ref) CFStringGetCString(unit_ref, buf, sizeof(buf), kCFStringEncodingUTF8);
+			const std::string_view unit{buf};
+			if (unit.find("nJ") != std::string_view::npos) return energy / 1e9;
+			if (unit.find("uJ") != std::string_view::npos or unit.find("\xc2\xb5J") != std::string_view::npos) return energy / 1e6;
+			if (unit.find("mJ") != std::string_view::npos) return energy / 1e3;
+			return energy;
+		}
+
+		bool init() {
+			CFRef<CFDictionaryRef> energy_chan(IOReportCopyChannelsInGroup(CFSTR("Energy Model"), nullptr, 0, 0, 0));
+			if (not energy_chan.get()) return false;
+
+			chan = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, CFDictionaryGetCount(energy_chan.get()), energy_chan.get());
+			CFMutableDictionaryRef sub_dict = nullptr;
+			sub = IOReportCreateSubscription(nullptr, chan, &sub_dict, 0, nullptr);
+			if (not sub) {
+				Logger::warning("Apple Silicon CPU power: Failed to create IOReport subscription");
+				CFRelease(chan);
+				chan = nullptr;
+				return false;
+			}
+			prev_sample = IOReportCreateSamples(sub, chan, nullptr);
+			prev_ns = now_ns();
+			return prev_sample != nullptr;
+		}
+
+		//? Average power in watts per SoC component since the previous call (-1 = unavailable)
+		struct Reading { float cpu = -1, gpu = -1, ane = -1, ram = -1; };
+
+		Reading sample() {
+			Reading r;
+			if (not sub) return r;
+			CFDictionaryRef cur_sample = IOReportCreateSamples(sub, chan, nullptr);
+			if (not cur_sample) return r;
+			const uint64_t cur_ns = now_ns();
+
+			if (prev_sample and cur_ns > prev_ns) {
+				CFRef<CFDictionaryRef> delta(IOReportCreateSamplesDelta(prev_sample, cur_sample, nullptr));
+				CFArrayRef channels = delta.get() ? (CFArrayRef)CFDictionaryGetValue(delta.get(), CFSTR("IOReportChannels")) : nullptr;
+				if (channels) {
+					const double secs = static_cast<double>(cur_ns - prev_ns) / 1e9;
+					double cpu = 0, gpu = 0, ane = 0, ram = 0;
+					bool got_cpu = false, got_gpu = false, got_ane = false, got_ram = false;
+					char buf[128];
+					for (CFIndex i = 0, count = CFArrayGetCount(channels); i < count; i++) {
+						auto item = (CFDictionaryRef)CFArrayGetValueAtIndex(channels, i);
+						if (not item) continue;
+						CFStringRef name_ref = IOReportChannelGetChannelName(item);
+						if (not name_ref or not CFStringGetCString(name_ref, buf, sizeof(buf), kCFStringEncodingUTF8)) continue;
+						const std::string_view n{buf};
+						//? "CPU Energy" on single-die chips, "DIE_<n>_CPU Energy" per die on Ultra chips
+						double* target = nullptr;
+						if (n == "CPU Energy" or n.ends_with("_CPU Energy")) { target = &cpu; got_cpu = true; }
+						else if (n == "GPU Energy") { target = &gpu; got_gpu = true; }
+						else if (n.starts_with("ANE")) { target = &ane; got_ane = true; }
+						else if (n.starts_with("DRAM")) { target = &ram; got_ram = true; }
+						if (target) *target += to_joules(IOReportSimpleGetIntegerValue(item, 0), IOReportChannelGetUnitLabel(item));
+					}
+					if (got_cpu) r.cpu = static_cast<float>(cpu / secs);
+					if (got_gpu) r.gpu = static_cast<float>(gpu / secs);
+					//? ANE channel may be missing while idle on some chips; report 0 rather than hiding it
+					r.ane = got_ane ? static_cast<float>(ane / secs) : 0.0f;
+					if (got_ram) r.ram = static_cast<float>(ram / secs);
+				}
+			}
+
+			if (prev_sample) CFRelease(prev_sample);
+			prev_sample = cur_sample;
+			prev_ns = cur_ns;
+			return r;
+		}
+	}  // namespace Power
+#endif
 }  // namespace Cpu
 
 namespace Mem {
@@ -705,6 +796,9 @@ namespace Shared {
 		Cpu::current_cpu.temp.insert(Cpu::current_cpu.temp.begin(), Shared::coreCount + 1, {});
 		Cpu::core_old_totals.insert(Cpu::core_old_totals.begin(), Shared::coreCount, 0);
 		Cpu::core_old_idles.insert(Cpu::core_old_idles.begin(), Shared::coreCount, 0);
+	#if defined(GPU_SUPPORT) && defined(__arm64__)
+		Cpu::supports_watts = Cpu::Power::init();
+	#endif
 		Cpu::collect();
 		for (auto &[field, vec] : Cpu::current_cpu.cpu_percent) {
 			if (not vec.empty() and not v_contains(Cpu::available_fields, field)) Cpu::available_fields.push_back(field);
@@ -1111,6 +1205,16 @@ namespace Cpu {
 
 		if (Config::getB("show_battery") and has_battery)
 			current_bat = get_battery();
+
+	#if defined(GPU_SUPPORT) && defined(__arm64__)
+		if (supports_watts and Config::getB("show_cpu_watts")) {
+			const auto pwr = Power::sample();
+			if (pwr.cpu >= 0) cpu.usage_watts = pwr.cpu;
+			cpu.pwr_gpu = pwr.gpu;
+			cpu.pwr_ane = pwr.ane;
+			cpu.pwr_ram = pwr.ram;
+		}
+	#endif
 
 		return cpu;
 	}

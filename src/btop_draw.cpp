@@ -903,6 +903,10 @@ namespace Cpu {
 		n_gpus_to_show = show_gpu ? (gpus.size() - (gpu_always ? 0 : Gpu::shown)) : 0;
 	#endif
 		max_row -= n_gpus_to_show;
+	#ifdef __APPLE__
+		const bool show_pwr_line = show_watts;
+		if (show_pwr_line) max_row--;
+	#endif
 
 		auto is_cpu_enabled = [&cpu](const std::int32_t num) -> bool {
 			return !cpu.active_cpus.has_value() || std::ranges::find(cpu.active_cpus.value(), num) != cpu.active_cpus.value().end();
@@ -956,6 +960,36 @@ namespace Cpu {
 				cy = 1; cx = (b_width / b_columns) * cc;
 			}
 		}
+
+	#ifdef __APPLE__
+		//? SoC power summary (CPU / GPU / ANE / RAM / total), like macmon
+		if (show_pwr_line and cy < b_height - 1 and cc <= b_columns) {
+			const auto fmt_w = [](float w) { return w < 0 ? string{"--"} : fmt::format("{:.{}f}", w, w < 9.95f ? 2 : w < 99.95f ? 1 : 0); };
+			const array<std::pair<string, float>, 4> parts = {{
+				{"CPU", cpu.usage_watts}, {"GPU", cpu.pwr_gpu}, {"ANE", cpu.pwr_ane}, {"RAM", cpu.pwr_ram}
+			}};
+			float total = 0;
+			for (const auto& [_, w] : parts) if (w > 0) total += w;
+
+			const string total_str = fmt_w(total) + 'W';
+			const int avail = b_width - 2;
+			int used = 3 + 1 + (int)total_str.size(); //? "PWR " + total
+			string body;
+			for (const auto& [name, w] : parts) {
+				const string val = fmt_w(w) + 'W';
+				const int len = 1 + (int)name.size() + 1 + (int)val.size();
+				if (used + len > avail) break;
+				used += len;
+				body += ' ' + Theme::c("main_fg") + name + ' ' + Theme::c("title") + val;
+			}
+			const int pwr_cy = b_height - 3 - n_gpus_to_show;
+			static float max_total_pwr = 1.0f;
+			max_total_pwr = max(max_total_pwr, total);
+			const float total_pct = clamp(total / max_total_pwr * 100.0f, 0.0f, 100.0f);
+			out += Mv::to(b_y + pwr_cy, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR " + Theme::g("cached").at(total_pct) + total_str + Fx::ub
+				+ body + string(max(avail - used, 0), ' ');
+		}
+	#endif
 
 		//? Load average
 		if (cy < b_height - 1 and cc <= b_columns) {
@@ -2328,10 +2362,12 @@ namespace Draw {
 			x = 1;
 			y = cpu_bottom ? Term::height - height + 1 : 1;
 
+			//? One extra row for the SoC power summary line (Apple Silicon)
+			const int pwr_line = (Config::getB("show_cpu_watts") and Cpu::supports_watts) ? 1 : 0;
 		#ifdef GPU_SUPPORT
-			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - 5)));
+			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - 5 - pwr_line)));
 		#else
-			b_columns = max(1, (int)ceil((double)(Shared::coreCount + 1) / (height - 5)));
+			b_columns = max(1, (int)ceil((double)(Shared::coreCount + 1) / (height - 5 - pwr_line)));
 		#endif
 			if (b_columns * (21 + 12 * show_temp) < width - (width / 3)) {
 				b_column_size = 2;
@@ -2352,9 +2388,9 @@ namespace Draw {
 			if (b_column_size == 0) b_width = (8 + 6 * show_temp) * b_columns + 1;
 		#ifdef GPU_SUPPORT
 			//gpus_extra_height = max(0, gpus_extra_height - 1);
-			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + gpus_extra_height);
+			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + gpus_extra_height + pwr_line);
 		#else
-			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4);
+			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + pwr_line);
 		#endif
 
 			b_x = x + width - b_width - 1;
