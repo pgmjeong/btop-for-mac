@@ -103,6 +103,8 @@ namespace Cpu {
 		virtual ~SMCConnection();
 
 		long long getTemp(int core);
+		//? Read an SMC "flt " key, returns -1 when missing or not a float
+		float getFloat(const char *key);
 
 	   private:
 		kern_return_t SMCReadKey(UInt32Char_t key, SMCVal_t *val);

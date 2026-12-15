@@ -107,6 +107,17 @@ namespace Cpu {
 		return result;
 	}
 
+	float SMCConnection::getFloat(const char *key) {
+		UInt32Char_t k{};
+		strncpy(k, key, 4);
+		SMCVal_t val;
+		if (SMCReadKey(k, &val) != kIOReturnSuccess or val.dataSize != 4 or strcmp(val.dataType, "flt ") != 0)
+			return -1;
+		float f;
+		memcpy(&f, val.bytes, sizeof(f));
+		return f;
+	}
+
 	kern_return_t SMCConnection::SMCReadKey(UInt32Char_t key, SMCVal_t *val) {
 		kern_return_t result;
 		SMCKeyData_t inputStructure;

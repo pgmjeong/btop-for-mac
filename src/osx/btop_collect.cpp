@@ -200,6 +200,7 @@ namespace Cpu {
 		CFMutableDictionaryRef chan = nullptr;
 		CFDictionaryRef prev_sample = nullptr;
 		uint64_t prev_ns = 0;
+		std::unique_ptr<SMCConnection> smc;
 
 		static uint64_t now_ns() {
 			static mach_timebase_info_data_t timebase = {0, 0};
@@ -233,11 +234,27 @@ namespace Cpu {
 			}
 			prev_sample = IOReportCreateSamples(sub, chan, nullptr);
 			prev_ns = now_ns();
+			try { smc = std::make_unique<SMCConnection>(); }
+			catch (const std::exception& e) { Logger::debug("Apple Silicon power: no SMC connection ({}), system power unavailable", e.what()); }
 			return prev_sample != nullptr;
 		}
 
 		//? Average power in watts per SoC component since the previous call (-1 = unavailable)
-		struct Reading { float cpu = -1, gpu = -1, ane = -1, ram = -1; };
+		struct Reading { float cpu = -1, gpu = -1, ane = -1, ram = -1, chip = -1, sys = -1; };
+
+		//? Whole-system power from SMC, same key order as macmon:
+		//? PSTR, then on Macs without a battery PDTR and PD0R (Mac Studio reads 0 from the first two)
+		float read_sys_power() {
+			if (not smc) return -1;
+			float first = -1;
+			for (const char* key : {"PSTR", "PDTR", "PD0R"}) {
+				if (key[1] != 'S' and has_battery) break;
+				const float w = smc->getFloat(key);
+				if (w > 0 and std::isfinite(w)) return w;
+				if (first < 0 and w >= 0) first = w;
+			}
+			return first;
+		}
 
 		Reading sample() {
 			Reading r;
@@ -251,7 +268,7 @@ namespace Cpu {
 				CFArrayRef channels = delta.get() ? (CFArrayRef)CFDictionaryGetValue(delta.get(), CFSTR("IOReportChannels")) : nullptr;
 				if (channels) {
 					const double secs = static_cast<double>(cur_ns - prev_ns) / 1e9;
-					double cpu = 0, gpu = 0, ane = 0, ram = 0;
+					double cpu = 0, gpu = 0, ane = 0, ram = 0, dcs = 0;
 					bool got_cpu = false, got_gpu = false, got_ane = false, got_ram = false;
 					char buf[128];
 					for (CFIndex i = 0, count = CFArrayGetCount(channels); i < count; i++) {
@@ -266,6 +283,7 @@ namespace Cpu {
 						else if (n == "GPU Energy") { target = &gpu; got_gpu = true; }
 						else if (n.starts_with("ANE")) { target = &ane; got_ane = true; }
 						else if (n.starts_with("DRAM")) { target = &ram; got_ram = true; }
+						else if (n.starts_with("DCS")) { target = &dcs; }
 						if (target) *target += to_joules(IOReportSimpleGetIntegerValue(item, 0), IOReportChannelGetUnitLabel(item));
 					}
 					if (got_cpu) r.cpu = static_cast<float>(cpu / secs);
@@ -273,6 +291,14 @@ namespace Cpu {
 					//? ANE channel may be missing while idle on some chips; report 0 rather than hiding it
 					r.ane = got_ane ? static_cast<float>(ane / secs) : 0.0f;
 					if (got_ram) r.ram = static_cast<float>(ram / secs);
+
+					//? Like macmon: a part can't draw more than the whole system, drop such spikes
+					r.sys = read_sys_power();
+					const auto checked = [&](float w) { return (r.sys > 0 and w > r.sys) ? 0.0f : w; };
+					r.cpu = checked(r.cpu); r.gpu = checked(r.gpu); r.ane = checked(r.ane); r.ram = checked(r.ram);
+					const float dcs_w = checked(static_cast<float>(dcs / secs));
+					r.chip = max(r.cpu, 0.0f) + max(r.gpu, 0.0f) + max(r.ane, 0.0f) + max(r.ram, 0.0f) + dcs_w;
+					if (r.sys > 0) r.sys = max(r.sys, r.chip);
 				}
 			}
 
@@ -1213,6 +1239,8 @@ namespace Cpu {
 			cpu.pwr_gpu = pwr.gpu;
 			cpu.pwr_ane = pwr.ane;
 			cpu.pwr_ram = pwr.ram;
+			cpu.pwr_chip = pwr.chip;
+			cpu.pwr_sys = pwr.sys;
 		}
 	#endif
 

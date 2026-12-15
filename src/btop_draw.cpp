@@ -962,31 +962,34 @@ namespace Cpu {
 		}
 
 	#ifdef __APPLE__
-		//? SoC power summary (CPU / GPU / ANE / RAM / total), like macmon
+		//? Power summary like macmon: system total (SMC), then chip total and its parts (IOReport)
 		if (show_pwr_line and cy < b_height - 1 and cc <= b_columns) {
 			const auto fmt_w = [](float w) { return w < 0 ? string{"--"} : fmt::format("{:.{}f}", w, w < 9.95f ? 2 : w < 99.95f ? 1 : 0); };
-			const array<std::pair<string, float>, 4> parts = {{
-				{"CPU", cpu.usage_watts}, {"GPU", cpu.pwr_gpu}, {"ANE", cpu.pwr_ane}, {"RAM", cpu.pwr_ram}
-			}};
-			float total = 0;
-			for (const auto& [_, w] : parts) if (w > 0) total += w;
+			const bool has_sys = cpu.pwr_sys > 0;
+			const float head = has_sys ? cpu.pwr_sys : cpu.pwr_chip;
+			const string head_label = has_sys ? "SYS " : "Chip ";
+			const string head_str = fmt_w(head) + 'W';
 
-			const string total_str = fmt_w(total) + 'W';
+			const array<std::pair<string, float>, 5> parts = {{
+				{"Chip", has_sys ? cpu.pwr_chip : -2.0f}, {"CPU", cpu.usage_watts}, {"GPU", cpu.pwr_gpu}, {"RAM", cpu.pwr_ram}, {"ANE", cpu.pwr_ane}
+			}};
+
 			const int avail = b_width - 2;
-			int used = 3 + 1 + (int)total_str.size(); //? "PWR " + total
+			int used = (int)head_label.size() + (int)head_str.size();
 			string body;
 			for (const auto& [name, w] : parts) {
+				if (w == -2.0f) continue; //? chip already shown as headline
 				const string val = fmt_w(w) + 'W';
 				const int len = 1 + (int)name.size() + 1 + (int)val.size();
 				if (used + len > avail) break;
 				used += len;
 				body += ' ' + Theme::c("main_fg") + name + ' ' + Theme::c("title") + val;
 			}
+			static float max_head_pwr = 1.0f;
+			max_head_pwr = max(max_head_pwr, head);
+			const float head_pct = clamp(head / max_head_pwr * 100.0f, 0.0f, 100.0f);
 			const int pwr_cy = b_height - 3 - n_gpus_to_show;
-			static float max_total_pwr = 1.0f;
-			max_total_pwr = max(max_total_pwr, total);
-			const float total_pct = clamp(total / max_total_pwr * 100.0f, 0.0f, 100.0f);
-			out += Mv::to(b_y + pwr_cy, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR " + Theme::g("cached").at(total_pct) + total_str + Fx::ub
+			out += Mv::to(b_y + pwr_cy, b_x + 1) + Theme::c("main_fg") + Fx::b + head_label + Theme::g("cached").at(head_pct) + head_str + Fx::ub
 				+ body + string(max(avail - used, 0), ' ');
 		}
 	#endif

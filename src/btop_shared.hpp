@@ -235,7 +235,7 @@ namespace Cpu {
 		array<double, 3> load_avg;
 		float usage_watts = 0;
 		//? Extra SoC power components (Apple Silicon), -1 when unavailable
-		float pwr_gpu = -1, pwr_ane = -1, pwr_ram = -1;
+		float pwr_gpu = -1, pwr_ane = -1, pwr_ram = -1, pwr_chip = -1, pwr_sys = -1;
 		std::optional<std::vector<std::int32_t>> active_cpus;
 	};
 
