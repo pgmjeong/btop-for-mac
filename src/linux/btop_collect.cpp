@@ -197,6 +197,9 @@ namespace Gpu {
 
 		struct nvmlUtilization_t {unsigned int gpu, memory;};
 		struct nvmlMemory_t {unsigned long long total, free, used;};
+		struct nvmlProcessUtilizationSample_t {unsigned int pid; unsigned long long timeStamp; unsigned int smUtil, memUtil, encUtil, decUtil;};
+		#define NVML_ERROR_NOT_FOUND                 6
+		#define NVML_ERROR_INSUFFICIENT_SIZE         7
 
 		//? Function pointers
 		const char* (*nvmlErrorString)(nvmlReturn_t);
@@ -216,6 +219,9 @@ namespace Gpu {
 		nvmlReturn_t (*nvmlDeviceGetPcieThroughput)(nvmlDevice_t, nvmlPcieUtilCounter_t, unsigned int*);
 		nvmlReturn_t (*nvmlDeviceGetEncoderUtilization)(nvmlDevice_t, unsigned int*, unsigned int*);
 		nvmlReturn_t (*nvmlDeviceGetDecoderUtilization)(nvmlDevice_t, unsigned int*, unsigned int*);
+		//? Optional: per-process GPU (SM) utilization, used for the per-process power column
+		nvmlReturn_t (*nvmlDeviceGetProcessUtilization)(nvmlDevice_t, nvmlProcessUtilizationSample_t*, unsigned int*, unsigned long long) = nullptr;
+		std::unordered_map<size_t, double> proc_watts();
 
 		//? Data
 		void* nvml_dl_handle;
@@ -1303,6 +1309,9 @@ namespace Gpu {
 
             #undef LOAD_SYM
 
+			//? Optional symbols: missing ones only disable the feature that needs them
+			nvmlDeviceGetProcessUtilization = (decltype(nvmlDeviceGetProcessUtilization))dlsym(nvml_dl_handle, "nvmlDeviceGetProcessUtilization");
+
 			//? Function calls
 			nvmlReturn_t result = nvmlInit();
     		if (result != NVML_SUCCESS) {
@@ -1327,8 +1336,54 @@ namespace Gpu {
 				//? Check supported functions & get maximums
 				Nvml::collect<1>(gpus.data());
 
+				//? Per-process power: GPU power split by each process's share of GPU (SM) time
+				if (nvmlDeviceGetProcessUtilization != nullptr) {
+					for (unsigned int i = 0; i < device_count; ++i) {
+						if (not gpus[i].supported_functions.pwr_usage) continue;
+						unsigned int count = 0;
+						const auto res = nvmlDeviceGetProcessUtilization(devices[i], nullptr, &count, 0);
+						if (res == NVML_SUCCESS or res == NVML_ERROR_INSUFFICIENT_SIZE or res == NVML_ERROR_NOT_FOUND) {
+							Proc::pwr_supported = true;
+							break;
+						}
+					}
+				}
+
 				return true;
 			} else {initialized = true; shutdown(); return false;}
+		}
+
+		//? Estimated GPU power per pid in watts: each device's power draw times the process's share
+		//? of the SM utilization samples recorded since the previous call
+		std::unordered_map<size_t, double> proc_watts() {
+			std::unordered_map<size_t, double> watts;
+			if (not initialized or nvmlDeviceGetProcessUtilization == nullptr) return watts;
+			static vector<unsigned long long> last_seen;
+			last_seen.resize(device_count, 0);
+			vector<nvmlProcessUtilizationSample_t> samples;
+			for (unsigned int i = 0; i < device_count; ++i) {
+				if (not gpus[i].supported_functions.pwr_usage or gpus[i].pwr_usage <= 0) continue;
+				unsigned int count = 0;
+				auto res = nvmlDeviceGetProcessUtilization(devices[i], nullptr, &count, last_seen[i]);
+				if (res != NVML_ERROR_INSUFFICIENT_SIZE or count == 0) continue;
+				samples.resize(count);
+				res = nvmlDeviceGetProcessUtilization(devices[i], samples.data(), &count, last_seen[i]);
+				if (res != NVML_SUCCESS) continue;
+
+				std::unordered_map<size_t, double> util;
+				double total = 0;
+				for (unsigned int s = 0; s < count; ++s) {
+					const auto& sample = samples[s];
+					last_seen[i] = max(last_seen[i], sample.timeStamp);
+					if (sample.smUtil == 0 or sample.smUtil > 100) continue;
+					util[sample.pid] += sample.smUtil;
+					total += sample.smUtil;
+				}
+				if (total <= 0) continue;
+				const double device_watts = gpus[i].pwr_usage / 1000.0;
+				for (const auto& [pid, u] : util) watts[pid] += device_watts * u / total;
+			}
+			return watts;
 		}
 
 		bool shutdown() {
@@ -3306,6 +3361,11 @@ namespace Proc {
 			else throw std::runtime_error("Failure to read /proc/stat");
 			pread.close();
 
+		#ifdef GPU_SUPPORT
+			//? Per-process power (share of NVIDIA GPU power), empty when unsupported
+			const auto gpu_proc_watts = Proc::pwr_supported ? Gpu::Nvml::proc_watts() : std::unordered_map<size_t, double>{};
+		#endif
+
 			//? Iterate over all pids in /proc
 			for (const auto& d: fs::directory_iterator(Shared::procPath)) {
 				if (Runner::stopping)
@@ -3485,6 +3545,13 @@ namespace Proc {
 
 				//? Update cached value with latest cpu times
 				new_proc.cpu_t = cpu_t;
+
+			#ifdef GPU_SUPPORT
+				if (Proc::pwr_supported) {
+					auto it = gpu_proc_watts.find(new_proc.pid);
+					new_proc.pwr_w = (it != gpu_proc_watts.end() ? it->second : 0.0);
+				}
+			#endif
 
 				if (show_detailed and not got_detailed and new_proc.pid == detailed_pid) {
 					got_detailed = true;

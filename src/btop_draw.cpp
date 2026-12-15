@@ -1846,12 +1846,10 @@ namespace Proc {
 			prog_size = (width > 70 ? 16 : ( width > 55 ? 8 : width - user_size - thread_size - 33));
 			cmd_size = (width > 55 ? width - prog_size - user_size - thread_size - 33 : -1);
 			tree_size = width - user_size - thread_size - 23;
-		#if defined(__APPLE__) && defined(__arm64__)
-			//? Per-process power column (Apple Silicon)
-			pwr_size = (width >= 70 ? 6 : 0);
+			//? Per-process power column (Apple Silicon energy, or NVIDIA GPU power share on Linux)
+			pwr_size = (Proc::pwr_supported and width >= 70 ? 6 : 0);
 			cmd_size -= pwr_size;
 			tree_size -= pwr_size;
-		#endif
 			if (not show_graphs) {
 				cmd_size += 5;
 				tree_size += 5;

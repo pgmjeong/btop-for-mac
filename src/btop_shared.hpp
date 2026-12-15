@@ -379,6 +379,8 @@ namespace Proc {
 
 	//? Contains the valid sorting options for processes
 	extern const vector<string> sort_vector;
+	//? True when per-process power (pwr_w) can be estimated on this system
+	extern bool pwr_supported;
 
 	//? Translation from process state char to explanative string
 	extern const std::unordered_map<char, string> proc_states;

@@ -362,6 +362,8 @@ auto detect_container() -> std::optional<std::string> {
 const array<string, 2> Gpu::mem_names { "used", "free" };
 #endif
 
+bool Proc::pwr_supported = false;
+
 const vector<string> Proc::sort_vector = {
 	"pid",
 	"name",

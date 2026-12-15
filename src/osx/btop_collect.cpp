@@ -775,6 +775,9 @@ namespace Shared {
 
 	void init() {
 		//? Shared global variables init
+	#if defined(__arm64__)
+		Proc::pwr_supported = true;
+	#endif
 
 		coreCount = sysconf(_SC_NPROCESSORS_ONLN); // this returns all logical cores (threads)
 		if (coreCount < 1) {
